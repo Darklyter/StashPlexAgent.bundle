@@ -160,7 +160,7 @@ class StashPlexAgent(Agent.Movies):
         if (Prefs["UseFullMediaPath"]):
             file_query = r"""query{findScenes(scene_filter:{path:{value:"<FILENAME>",modifier:EQUALS}}){scenes{id,title,date,studio{id,name},performers{name}}}}"""
         else:
-            file_query = r"""query{findScenes(scene_filter:{path:{value:"\"<FILENAME>\"",modifier:INCLUDES}}){scenes{id,title,date,studio{id,name},performers{name}}}}"""
+            file_query = r"""query{findScenes(scene_filter:{path:{value:"<FILENAME>",modifier:INCLUDES}}){scenes{id,title,date,studio{id,name},performers{name}}}}"""
             filename = os.path.splitext(os.path.basename(filename))[0]
         if filename:
             filename = filename.replace('"', r'\"')
