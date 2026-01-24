@@ -120,7 +120,7 @@ def FormattedTitle(data, fallback_title=None):
                         title = remove_prefix(title, performer)
                     title = remove_prefix(title, " - ")
                     title = title.strip()
-        if "studio" in title_format:
+        if "studio" in title_format and data.get('studio'):
             studio = data['studio']['name']
 
         if "filename" in title_format:
