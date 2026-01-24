@@ -19,6 +19,13 @@ def Start():
     HTTP.CacheTime = 0.1
     ValidatePrefs()
 
+def redact_sensitive_params(url):
+    """Redact API keys and tokens from URLs for safe logging."""
+    import re
+    url = re.sub(r'([?&])apikey=[^&]*', r'\1apikey=REDACTED', url, flags=re.IGNORECASE)
+    url = re.sub(r'([?&])X-Plex-Token=[^&]*', r'\1X-Plex-Token=REDACTED', url, flags=re.IGNORECASE)
+    return url
+
 def HttpReq(url, authenticate=True, retry=True):
     if DEBUG:
         Log("Requesting: %s" % url)
@@ -33,7 +40,7 @@ def HttpReq(url, authenticate=True, retry=True):
     try:
         connecttoken = connectstring % (Prefs['Hostname'].strip(), Prefs['Port'].strip(), url, api_string)
         if DEBUG:
-            Log(connecttoken)
+            Log(redact_sensitive_params(connecttoken))
         return JSON.ObjectFromString(
             HTTP.Request(connecttoken).content)
     except Exception as e:
@@ -63,7 +70,7 @@ def HttpPost(url, authenticate=True, retry=True):
     try:
         connecttoken = connectstring % (Prefs['Hostname'].strip(), Prefs['Port'].strip(), api_string)
         if DEBUG:
-            Log(connecttoken)
+            Log(redact_sensitive_params(connecttoken))
             Log(url)
         return JSON.ObjectFromString(
             HTTP.Request(connecttoken, data=url, headers=graphql_headers,method='POST').content)
@@ -163,7 +170,8 @@ class StashPlexAgent(Agent.Movies):
             file_query = r"""query{findScenes(scene_filter:{path:{value:"<FILENAME>",modifier:INCLUDES}}){scenes{id,title,date,studio{id,name},performers{name}}}}"""
             filename = os.path.splitext(os.path.basename(filename))[0]
         if filename:
-            filename = filename.replace('"', r'\"')
+            # Escape backslashes first, then double quotes for GraphQL string safety
+            filename = filename.replace('\\', '\\\\').replace('"', r'\"')
             filename = urllib2.quote(filename.encode('UTF-8'))
             query = file_query.replace("<FILENAME>", filename)
             request = HttpReq(query)
@@ -186,7 +194,7 @@ class StashPlexAgent(Agent.Movies):
         DEBUG = Prefs['debug']
         Log("update(%s)" % metadata.id)
         mid = metadata.id
-        id_query = "query{findScene(id:%s){id,title,details,urls,date,files{path},rating100,paths{screenshot,stream}movies{movie{id,name}}studio{id,name,image_path,parent_studio{id,name,details}}organized,stash_ids{stash_id,endpoint}tags{id,name}performers{name,image_path,tags{id,name}}movies{movie{name}}galleries{id,title,url}}}"
+        id_query = "query{findScene(id:%s){id,title,details,urls,date,files{path},rating100,paths{screenshot,stream}movies{movie{id,name}}studio{id,name,image_path,parent_studio{id,name,details}}organized,stash_ids{stash_id,endpoint}tags{id,name}performers{name,image_path,tags{id,name}}movies{movie{name}}galleries{id,title,url,images{id,title,file{width,height}}}}}"
         data = HttpReq(id_query % mid)
         data = data['data']['findScene']
         metadata.collections.clear()
@@ -271,55 +279,57 @@ class StashPlexAgent(Agent.Movies):
                     if not stashRating is None:
                         Log('Set media rating to %s' % stashRating)
                         host = "http://127.0.0.1:32400"
-                        token = os.environ['PLEXTOKEN']
-
-                        # get section details
-                        # inspired by https://github.com/suparngp/plex-personal-shows-agent.bundle/blob/master/Contents/Code/__init__.py#L31
-                        sectionQueryEncoded = urllib.urlencode({
-                            "X-Plex-Token": token
-                        })
-                        section_lookup_url = '{host}/library/metadata/{media_id}?{sectionQueryEncoded}'.format(
-                            host=host,
-                            media_id=media.id,
-                            sectionQueryEncoded=sectionQueryEncoded
-                        )
-                        if DEBUG:
-                            Log('Section lookup request: %s' % section_lookup_url)
-                        ratings_meta = json.loads(HTTP.Request(url=section_lookup_url, immediate=True, headers={'Accept': 'application/json'}).content)
-
-                        identifier = ratings_meta['MediaContainer']['identifier']
-                        if 'ratingKey' in ratings_meta['MediaContainer']['Metadata'][0] and ratings_meta['MediaContainer']['Metadata'][0]['ratingKey']:
-                            rating_key = ratings_meta['MediaContainer']['Metadata'][0]['ratingKey']
+                        token = os.environ.get('PLEXTOKEN')
+                        if not token:
+                            Log('ERROR: PLEXTOKEN environment variable not set. Cannot sync user ratings.')
                         else:
-                            rating_key = 0
-                        if 'userRating' in ratings_meta['MediaContainer']['Metadata'][0] and ratings_meta['MediaContainer']['Metadata'][0]['userRating']:
-                            userRating = ratings_meta['MediaContainer']['Metadata'][0]['userRating']
-                        else:
-                            userRating = 0
-
-                        if float(userRating) != float(stashRating):
-                            rateQueryEncoded = urllib.urlencode({
-                                "key": rating_key,
-                                "identifier": identifier,
-                                "rating": stashRating,
+                            # get section details
+                            # inspired by https://github.com/suparngp/plex-personal-shows-agent.bundle/blob/master/Contents/Code/__init__.py#L31
+                            sectionQueryEncoded = urllib.urlencode({
                                 "X-Plex-Token": token
                             })
-                            rateUrl = '{host}/:/rate?{rateQueryEncoded}'.format(
+                            section_lookup_url = '{host}/library/metadata/{media_id}?{sectionQueryEncoded}'.format(
                                 host=host,
-                                rateQueryEncoded=rateQueryEncoded
+                                media_id=media.id,
+                                sectionQueryEncoded=sectionQueryEncoded
                             )
                             if DEBUG:
-                                Log('Rate request: %s' % rateUrl)
-                            # inspired by https://github.com/pkkid/python-plexapi/blob/9b8c7d522d1ca94a0782b940c03d257d8dd071a0/plexapi/mixins.py#L317
-                            request = urllib2.Request(url=rateUrl, data=urllib.urlencode({'dummy':'dummy'}), headers={
-                                'Content-Type': 'text/html',
-                            })
-                            request.get_method = lambda: 'GET'
-                            response = urllib2.urlopen(request)
-                            if DEBUG:
-                                Log("setUserRating: response: %s" % response.read())
-                        else:
-                            Log("User rating %s already set to %s" % (userRating, stashRating))
+                                Log('Section lookup request: %s' % redact_sensitive_params(section_lookup_url))
+                            ratings_meta = json.loads(HTTP.Request(url=section_lookup_url, immediate=True, headers={'Accept': 'application/json'}).content)
+
+                            identifier = ratings_meta['MediaContainer']['identifier']
+                            if 'ratingKey' in ratings_meta['MediaContainer']['Metadata'][0] and ratings_meta['MediaContainer']['Metadata'][0]['ratingKey']:
+                                rating_key = ratings_meta['MediaContainer']['Metadata'][0]['ratingKey']
+                            else:
+                                rating_key = 0
+                            if 'userRating' in ratings_meta['MediaContainer']['Metadata'][0] and ratings_meta['MediaContainer']['Metadata'][0]['userRating']:
+                                userRating = ratings_meta['MediaContainer']['Metadata'][0]['userRating']
+                            else:
+                                userRating = 0
+
+                            if float(userRating) != float(stashRating):
+                                rateQueryEncoded = urllib.urlencode({
+                                    "key": rating_key,
+                                    "identifier": identifier,
+                                    "rating": stashRating,
+                                    "X-Plex-Token": token
+                                })
+                                rateUrl = '{host}/:/rate?{rateQueryEncoded}'.format(
+                                    host=host,
+                                    rateQueryEncoded=rateQueryEncoded
+                                )
+                                if DEBUG:
+                                    Log('Rate request: %s' % redact_sensitive_params(rateUrl))
+                                # inspired by https://github.com/pkkid/python-plexapi/blob/9b8c7d522d1ca94a0782b940c03d257d8dd071a0/plexapi/mixins.py#L317
+                                request = urllib2.Request(url=rateUrl, data=urllib.urlencode({'dummy':'dummy'}), headers={
+                                    'Content-Type': 'text/html',
+                                })
+                                request.get_method = lambda: 'GET'
+                                response = urllib2.urlopen(request)
+                                if DEBUG:
+                                    Log("setUserRating: response: %s" % response.read())
+                            else:
+                                Log("User rating %s already set to %s" % (userRating, stashRating))
                     else:
                         Log("Media has no user rating, skipping")
 
