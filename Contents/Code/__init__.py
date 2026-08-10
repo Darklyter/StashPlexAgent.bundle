@@ -460,18 +460,32 @@ class StashPlexAgent(Agent.Movies):
                     api_string = ""
                     if Prefs['APIKey']:
                         api_string = '&apikey=%s' % Prefs['APIKey']
+                    
+                    if Prefs['UseHTTPS']:
+                        base_url = 'https://%s:%s' % (Prefs['Hostname'].strip(), Prefs['Port'].strip())
+                    else:
+                        base_url = 'http://%s:%s' % (Prefs['Hostname'].strip(), Prefs['Port'].strip())
+
                     models=data["performers"]
                     for model in models:
                         if DEBUG:
-                            Log("Pulling Model: " + model["name"] + " With Image: " + model["image_path"])
-                        role = metadata.roles.new()
-                        role.name = model["name"]
-                        role.photo = model["image_path"] + api_string
-                        # role.role = "" # We can set a role for the performers, but pretty useless in most cases
-            except:
+                            Log("Pulling Model: " + model["name"] + " With Image: " + str(model.get("image_path")))
+                        if "name" in model and model["name"]:
+                            role = metadata.roles.new()
+                            role.name = model["name"]
+                            if "image_path" in model and model["image_path"]:
+                                photo_url = model["image_path"]
+                                if photo_url.startswith('/'):
+                                    photo_url = base_url + photo_url
+                                role.photo = photo_url + api_string
+                            # role.role = "" # We can set a role for the performers, but pretty useless in most cases
+            except Exception as e:
+                Log("Error processing performers: %s" % str(e))
                 pass
 
             # Add posters and fan art.
+            valid_poster_keys = []
+
             if not data["paths"]["screenshot"] is None:
                 api_string = ""
                 if Prefs['APIKey']:
@@ -482,7 +496,9 @@ class StashPlexAgent(Agent.Movies):
                     #  Seems to impact IO, and probably shouldn't be needed due to Plex removing old bundles every week.
                     #clear_posters(metadata)
                     #clear_art(metadata)
-                    metadata.posters[data["paths"]["screenshot"] + api_string] = Proxy.Media(thumb, sort_order=0)
+                    screenshot_url = data["paths"]["screenshot"] + api_string
+                    metadata.posters[screenshot_url] = Proxy.Media(thumb, sort_order=0)
+                    valid_poster_keys.append(screenshot_url)
 
                     # I comment out "art", as it looks much better when it's loaded via the files in Plex, especially on TV-mode. Otherwise you simply have a duplicate cover as background, not very useful.
                     #metadata.art[data["paths"]["screenshot"] + api_string] = Proxy.Media(thumb, sort_order=0)
@@ -500,27 +516,32 @@ class StashPlexAgent(Agent.Movies):
                     imagestring = 'http://%s:%s/image/%s/image' + api_string
                 if not data["galleries"] is None:
                     for gallery in data["galleries"]:
-                        for image in gallery["images"]:
-                            if Prefs["SortGalleryImages"]:
-                                if image["file"]["height"] > image["file"]["width"]:
-                                    image_orientation = "poster"
+                        if "images" in gallery and gallery["images"]:
+                            for image in gallery["images"]:
+                                if Prefs["SortGalleryImages"]:
+                                    if image["file"]["height"] > image["file"]["width"]:
+                                        image_orientation = "poster"
+                                    else:
+                                        image_orientation = "background"
                                 else:
-                                    image_orientation = "background"
-                            else:
-                                image_orientation = "all"
-                            imageurl = imagestring % (Prefs['Hostname'], Prefs['Port'], image["id"])
-                            try:
-                                thumb = HTTP.Request(imageurl)
-                                if image_orientation == "poster" or image_orientation == "all":
-                                    if DEBUG:
-                                        Log("Inserting Poster image: " + image["title"] + " (" + str(image["file"]["width"]) + "x" + str(image["file"]["height"]) + " WxH)")
-                                    metadata.posters[imageurl] = Proxy.Media(thumb)
-                                if image_orientation == "background" or image_orientation == "all":
-                                    if DEBUG:
-                                        Log("Inserting Background image: " + image["title"] + " (" + str(image["file"]["width"]) + "x" + str(image["file"]["height"]) + " WxH)")
+                                    image_orientation = "all"
+                                imageurl = imagestring % (Prefs['Hostname'], Prefs['Port'], image["id"])
+                                try:
+                                    thumb = HTTP.Request(imageurl)
+                                    if image_orientation == "poster" or image_orientation == "all":
+                                        if DEBUG:
+                                            Log("Inserting Poster image: " + image["title"] + " (" + str(image["file"]["width"]) + "x" + str(image["file"]["height"]) + " WxH)")
+                                        metadata.posters[imageurl] = Proxy.Media(thumb)
+                                        valid_poster_keys.append(imageurl)
+                                    if image_orientation == "background" or image_orientation == "all":
+                                        if DEBUG:
+                                            Log("Inserting Background image: " + image["title"] + " (" + str(image["file"]["width"]) + "x" + str(image["file"]["height"]) + " WxH)")
                                         metadata.art[imageurl] = Proxy.Media(thumb)
-                            except Exception as e:
-                                pass
+                                except Exception as e:
+                                    pass
+
+            # Validate poster keys to purge invalid, broken, or old cached poster entries (deletes blank boxes)
+            metadata.posters.validate_keys(valid_poster_keys)
 
             if Prefs["AddPlexURL"]:
                 addurl = "plex/library/metadata/%s" % media.id
@@ -532,4 +553,3 @@ class StashPlexAgent(Agent.Movies):
                     if DEBUG:
                         Log("Plex URL already exists on Stash")
                     pass
-
