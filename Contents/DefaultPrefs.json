@@ -61,7 +61,7 @@
     },
     {
         "id": "AppendPerformerTags",
-        "label": "Include Performer Tags with the scraped scene tags?",
+        "label": "Include Performer Tags with the scraped scene tags? (They follow the same Collection rules as scene tags.)",
         "type": "bool",
         "default": false
     },
@@ -121,7 +121,7 @@
     },
     {
         "id": "UseSiteForStudioCollectionTags",
-        "label": "If Studio is not defined, use Site instead (In Stash, Studio is the parent of the scene Studio)",
+        "label": "If the scene's studio has no parent studio, use the studio itself for the Studio collection",
         "type": "bool",
         "default": false
     },
@@ -139,13 +139,13 @@
     },
     {
         "id": "CreateMovieCollectionTags",
-        "label": "Auto create Plex Collection tags for associated scene Movie",
+        "label": "Auto create Plex Collection tags for the scene's Groups (Movies)",
         "type": "bool",
         "default": false
     },
     {
         "id": "PrefixMovieCollectionTags",
-        "label": "Prefix for Movie Collection Names (The Movie title (if available) will be appended to this value)",
+        "label": "Prefix for Group (Movie) Collection Names (The Group name will be appended to this value)",
         "type": "text",
         "default": "Movie: "
     },
@@ -162,14 +162,20 @@
         "default": "Actor: "
     },
     {
+        "id": "UsePerformerDisambiguation",
+        "label": "Add the Stash performer disambiguation to performer names and collections, e.g. 'Jane Doe (2010s)'",
+        "type": "bool",
+        "default": false
+    },
+    {
         "id": "CreateRatingTags",
-        "label": "Auto create Plex Collection tags for Stash star rating",
+        "label": "Auto create Plex Collection tags for the Stash star rating (out of 5, e.g. 'Rating: 4 Stars')",
         "type": "bool",
         "default": false
     },
     {
         "id": "SaveUserRatings",
-        "label": "Auto sync Stash ratings to Plex user ratings",
+        "label": "Auto sync Stash ratings to Plex user ratings (overwrites the Plex user rating)",
         "type": "bool",
         "default": false
     },
