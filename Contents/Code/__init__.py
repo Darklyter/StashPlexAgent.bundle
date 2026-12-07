@@ -1,147 +1,214 @@
-import os, urllib, urllib2, json
-import dateutil.parser as dateparser
-import copy
+import os, re, json, urllib, urllib2, datetime
 
-# preferences
-preference = Prefs
-DEBUG = preference['debug']
-if DEBUG:
-  Log('Agent debug logging is enabled!')
-else:
-  Log('Agent debug logging is disabled!')
+# Plex's own server, used only to sync user ratings (SaveUserRatings).
+PLEX_HOST = 'http://127.0.0.1:32400'
 
-def ValidatePrefs():
+SEARCH_QUERY = """
+query FindScenesByPath($scene_filter: SceneFilterType!) {
+  findScenes(scene_filter: $scene_filter, filter: {per_page: 50}) {
+    scenes {
+      id title date
+      files { path }
+      studio { name }
+      performers { name tags { id } }
+    }
+  }
+}"""
+
+SCENE_QUERY = """
+query FindScene($id: ID!) {
+  findScene(id: $id) {
+    id title details urls date organized rating100
+    files { path }
+    paths { screenshot }
+    studio { id name parent_studio { id name } }
+    stash_ids { stash_id endpoint }
+    tags { id name }
+    performers { name disambiguation image_path tags { id name } }
+    groups { group { id name } }
+    galleries { id title }
+  }
+}"""
+
+GALLERY_IMAGES_QUERY = """
+query GalleryImages($gallery: ID!) {
+  findImages(image_filter: {galleries: {value: [$gallery], modifier: INCLUDES}}, filter: {per_page: -1}) {
+    images {
+      id title
+      paths { image }
+      visual_files {
+        ... on ImageFile { width height }
+        ... on VideoFile { width height }
+      }
+    }
+  }
+}"""
+
+ADD_URL_MUTATION = """
+mutation UpdateSceneURLs($input: BulkSceneUpdateInput!) {
+  bulkSceneUpdate(input: $input) { id }
+}"""
+
+
+class StashError(Exception):
     pass
 
-def Start():
-    Log("Stash metadata agent started")
-    HTTP.Headers['Accept'] = 'application/json'
-    HTTP.CacheTime = 0.1
-    ValidatePrefs()
 
-def HttpReq(url, authenticate=True, retry=True):
-    if DEBUG:
-        Log("Requesting: %s" % url)
-    api_string = ''
-    if Prefs['APIKey']:
-        api_string = '&apikey=%s' % Prefs['APIKey']
+# ---------------------------------------------------------------- helpers
 
-    if Prefs['UseHTTPS']:
-        connectstring = 'https://%s:%s/graphql?query=%s%s'
-    else:
-        connectstring = 'http://%s:%s/graphql?query=%s%s'
+def debug_enabled():
+    return bool(Prefs['debug'])
+
+def LogDebug(message):
+    if debug_enabled():
+        Log(message)
+
+def to_unicode(value):
+    if value is None:
+        return u''
+    if isinstance(value, str):
+        return value.decode('utf-8', 'replace')
+    return unicode(value)
+
+def pref_text(name, default=u''):
+    """A text preference as unicode, unstripped (prefixes keep their trailing space)."""
+    value = Prefs[name]
+    return to_unicode(value) if value else default
+
+def pref_id_set(name):
+    """A comma separated list of Stash IDs; '0' or blank means none."""
+    ids = [x.strip() for x in pref_text(name).split(u',')]
+    return set(x for x in ids if x and x != u'0')
+
+def api_key():
+    return pref_text('APIKey').strip()
+
+def api_headers():
+    key = api_key()
+    return {'ApiKey': key} if key else {}
+
+def with_api_key(url):
+    """Plex fetches some URLs itself (performer photos), so they need the key in the URL."""
+    key = api_key()
+    if not key:
+        return url
+    return url + ('&' if '?' in url else '?') + urllib.urlencode({'apikey': key.encode('utf-8')})
+
+def stash_base_url():
+    scheme = 'https' if Prefs['UseHTTPS'] else 'http'
+    host = pref_text('Hostname', u'127.0.0.1').strip()
+    port = pref_text('Port').strip()
+    return u'%s://%s:%s' % (scheme, host, port) if port else u'%s://%s' % (scheme, host)
+
+def stash_graphql(query, variables=None, retry=True):
+    """POST a GraphQL query to Stash and return its 'data'. Raises on HTTP or GraphQL errors."""
+    url = stash_base_url() + u'/graphql'
+    body = json.dumps({'query': query, 'variables': variables or {}})
+    headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+    headers.update(api_headers())
+    LogDebug(u'Stash GraphQL %s variables=%s' % (url, json.dumps(variables or {})))
     try:
-        connecttoken = connectstring % (Prefs['Hostname'].strip(), Prefs['Port'].strip(), url, api_string)
-        if DEBUG:
-            Log(connecttoken)
-        return JSON.ObjectFromString(
-            HTTP.Request(connecttoken).content)
+        response = json.loads(HTTP.Request(url, data=body, headers=headers, method='POST',
+                                           cacheTime=0, immediate=True).content)
     except Exception as e:
-        if not retry:
-            raise e
-        return HttpReq(url, authenticate, False)
+        if retry:
+            Log(u'Stash request failed (%s), retrying once' % e)
+            return stash_graphql(query, variables, retry=False)
+        raise
+    if response.get('errors'):
+        raise StashError(u'; '.join(to_unicode(err.get('message')) for err in response['errors']))
+    return response.get('data') or {}
 
-def HttpPost(url, authenticate=True, retry=True):
-    if DEBUG:
-        Log("Using GraphQL: %s" % url)
-    api_string = ''
-    if Prefs['APIKey']:
-        api_string = '?apikey=%s' % Prefs['APIKey']
+def fetch_image(url):
+    return HTTP.Request(url, headers=api_headers(), cacheTime=0, immediate=True).content
 
-    graphql_headers = {
-        "Accept-Encoding": "gzip, deflate, br",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Connection": "keep-alive",
-        "DNT": "1"
-    }
+def regex_escape(text):
+    """Escape for Stash's (Go RE2) regex matching; re.escape would also escape non-ASCII letters."""
+    return re.sub(r'([\\.+*?()|\[\]{}^$])', r'\\\1', text)
 
-    if Prefs['UseHTTPS']:
-        connectstring = 'https://%s:%s/graphql%s'
-    else:
-        connectstring = 'http://%s:%s/graphql%s'
+def performer_label(performer):
+    """Name, plus Stash's disambiguation if enabled, so same-named performers stay apart in Plex."""
+    name = to_unicode(performer.get('name')).strip()
+    disambiguation = to_unicode(performer.get('disambiguation')).strip() if Prefs['UsePerformerDisambiguation'] else u''
+    return u'%s (%s)' % (name, disambiguation) if name and disambiguation else name
+
+def path_stem(path):
+    """File name without folders or extension; handles both / and \\ separators."""
+    name = re.split(r'[\\/]', to_unicode(path))[-1]
+    return os.path.splitext(name)[0]
+
+def run_step(name, function, *args):
+    """Run one part of the update so a failure in it doesn't stop the others."""
     try:
-        connecttoken = connectstring % (Prefs['Hostname'].strip(), Prefs['Port'].strip(), api_string)
-        if DEBUG:
-            Log(connecttoken)
-            Log(url)
-        return JSON.ObjectFromString(
-            HTTP.Request(connecttoken, data=url, headers=graphql_headers,method='POST').content)
+        function(*args)
     except Exception as e:
-        if not retry:
-            raise e
-        return HttpPost(url, authenticate, False)
+        Log.Exception(u'Error while setting %s: %s' % (name, e))
 
-# set title with stash metadata
-# TODO: add advanced mode to be able to format title with any scene metadata
-# Note: why not do these changes directly in Stash...? Why have different title in Plex?
+def add_collection(metadata, name):
+    if name:
+        LogDebug(u'Adding collection: %s' % name)
+        metadata.collections.add(name)
+
+
+# ---------------------------------------------------------------- title
+
+def remove_prefix(text, prefix):
+    if prefix and text.startswith(prefix):
+        return text[len(prefix):]
+    return text
+
+def title_performer(data):
+    """Name of the first performer not tagged with one of the ignored tags."""
+    ignore_tags = pref_id_set('IgnoreTags')
+    for performer in data.get('performers') or []:
+        name = to_unicode(performer.get('name')).strip()
+        if not name:
+            continue
+        # (Plex's sandbox has no any() or all() builtins.)
+        if [tag for tag in performer.get('tags') or [] if tag.get('id') in ignore_tags]:
+            continue
+        return name
+    return u''
+
 def FormattedTitle(data, fallback_title=None):
-    title = data['title']
-    title_format = Prefs['TitleFormat']
-
-    def remove_prefix(text, prefix):
-        if text.startswith(prefix):
-            return text[len(prefix):]
-        return text  # or whatever
-
-    if title is None or title == u'':
-        Log("Stash title is empty, using fallback title: %s" % fallback_title)
+    """Build the Plex title from the TitleFormat preference."""
+    title = to_unicode(data.get('title')).strip()
+    if not title:
+        Log(u'Stash title is empty, using fallback title: %s' % fallback_title)
         return fallback_title
-    else:
-        performer = ""
-        studio = ""
-        date = data['date']
-        title = data['title']
-        if "performer" in title_format and "performers" in data:
-            performers = copy.copy(data['performers'])
-            Log("original performers: %s" % performers)
-            if len(performers) > 0:
-                # filter out performers with no name or performers with the tag 'PlexPluginSkipTitle'
-                for idx in range(len(performers)-1):
-                    performer = performers[idx]
-                    Log("check performer: %s" % performer['name'])
-                    if 'name' in performer and performer['name'] is None or performer['name'] == u'':
-                        performers.remove(performer)
-                    if 'tags' in performer and performer['tags'] is not None and len(performer['tags']) > 0:
-                        if Prefs["IgnoreTags"]:
-                            ignore_tags = Prefs["IgnoreTags"].split(",")
-                            ignore_tags = list(map(lambda x: x.strip(), ignore_tags))
-                        else:
-                            ignore_tags = []
-                        for tag in performer['tags']:
-                            if tag['id'] in ignore_tags:
-                                performers.remove(performer)
-                                continue
-                Log("filtered performers: %s" % performers)
-                if (len(performers) > 0 and performers[0]['name']):
-                    performer = performers[0]['name']
-                    if (Prefs['RemovePerformerFromTitle']):
-                        # remove duplicate performer name from title
-                        title = remove_prefix(title, performer)
-                    title = remove_prefix(title, " - ")
-                    title = title.strip()
-        if "studio" in title_format:
-            studio = data['studio']['name']
 
-        if "filename" in title_format:
-            clean_filename = os.path.splitext(os.path.basename(data["files"][0]["path"]))[0]
-            title = title_format.format(
-                performer=performer,
-                title=title,
-                date=data['date'],
-                studio=studio,
-                filename=clean_filename
-            )
-        else:
-            title = title_format.format(
-                performer=performer,
-                title=title,
-                date=data['date'],
-                studio=studio
-            )
+    performer = title_performer(data)
+    if performer:
+        stripped = title
+        if Prefs['RemovePerformerFromTitle']:
+            stripped = remove_prefix(stripped, performer)
+        # Keep the original if the title was nothing but the performer's name.
+        title = re.sub(u'^[-\u2013\u2014:|]\\s+', u'', stripped.strip()).strip() or title
 
-    return title
+    files = data.get('files') or []
+    values = {
+        'performer': performer,
+        'title': title,
+        'date': to_unicode(data.get('date')),
+        'studio': to_unicode((data.get('studio') or {}).get('name')),
+        'filename': path_stem(files[0].get('path')) if files else u'',
+    }
+    title_format = pref_text('TitleFormat', u'{title}')
+    try:
+        result = title_format.format(**values)
+    except (KeyError, IndexError, ValueError) as e:
+        Log(u'TitleFormat "%s" is invalid (%s); using the plain title' % (title_format, e))
+        return title
 
+    # Tidy up after empty fields: "( )", "[]", and separators left dangling at either end.
+    result = re.sub(r'\(\s*\)|\[\s*\]', u'', result)
+    result = re.sub(r'\s+-(\s+-)+\s+', u' - ', result)
+    result = re.sub(r'^[\s\-]*-\s+|\s+-[\s\-]*$', u'', result)
+    result = re.sub(r'\s{2,}', u' ', result).strip()
+    return result or title
+
+
+# ---------------------------------------------------------------- agent
 
 class StashPlexAgent(Agent.Movies):
     name = 'Stash Plex Agent'
@@ -152,384 +219,290 @@ class StashPlexAgent(Agent.Movies):
     persist_stored_files = False
     accepts_from = ['com.plexapp.agents.xbmcnfo', 'com.plexapp.agents.phoenixadult', 'com.plexapp.agents.data18-phoenix', 'com.plexapp.agents.adultdvdempire']
 
-    def search(self, results, media, lang = Locale.Language.English):
-        DEBUG = Prefs['debug']
-        mediaFile = media.items[0].parts[0].file
-        filename = String.Unquote(mediaFile).encode('utf8', 'ignore')
-        filename_clean = os.path.splitext(os.path.basename(filename))[0]
-        if (Prefs["UseFullMediaPath"]):
-            file_query = r"""query{findScenes(scene_filter:{path:{value:"<FILENAME>",modifier:EQUALS}}){scenes{id,title,date,studio{id,name},performers{name}}}}"""
+    def search(self, results, media, lang=Locale.Language.English):
+        path = to_unicode(String.Unquote(media.items[0].parts[0].file))
+        stem = path_stem(path)
+        if not stem:
+            Log(u'No file name to search for')
+            return
+
+        if Prefs['UseFullMediaPath']:
+            path_filter = {'value': path, 'modifier': 'EQUALS'}
+        elif u'"' in stem:
+            # Stash reads double quotes in an INCLUDES value as phrase marks, so a name that
+            # contains one is matched with an exact (slower) regex on the file name instead.
+            path_filter = {'value': u'(^|[\\\\/])%s\\.[^.\\\\/]+$' % regex_escape(stem), 'modifier': 'MATCHES_REGEX'}
         else:
-            file_query = r"""query{findScenes(scene_filter:{path:{value:"\"<FILENAME>\"",modifier:INCLUDES}}){scenes{id,title,date,studio{id,name},performers{name}}}}"""
-            filename = os.path.splitext(os.path.basename(filename))[0]
-        if filename:
-            filename = filename.replace('"', r'\"')
-            filename = urllib2.quote(filename.encode('UTF-8'))
-            query = file_query.replace("<FILENAME>", filename)
-            request = HttpReq(query)
-            if DEBUG:
-                Log(request)
-            movie_data = request['data']['findScenes']['scenes']
-            score = 100 if len(movie_data) == 1 else 85
-            for scene in movie_data:
-                if scene['date']:
-                    title = scene['title'] + ' - ' + scene['date']
-                else:
-                    title = filename_clean
-                Log("Title Found: " + title + " Score: " + str(score) + " ID:" + scene['id'])
-                if Prefs['UseFormattedTitle']:
-                    title = FormattedTitle(scene, title)
-                results.Append(MetadataSearchResult(id = str(scene['id']), name = title, score = int(score), lang = lang))
+            # Quoted, so Stash matches the whole name as one phrase.
+            path_filter = {'value': u'"%s"' % stem, 'modifier': 'INCLUDES'}
 
+        try:
+            scenes = stash_graphql(SEARCH_QUERY, {'scene_filter': {'path': path_filter}})['findScenes']['scenes']
+        except Exception as e:
+            Log.Exception(u'Stash search for "%s" failed: %s' % (path, e))
+            return
+        LogDebug(u'Search for "%s" found %d scene(s)' % (stem, len(scenes)))
 
-    def update(self, metadata, media, lang = Locale.Language.English, force=False):
-        DEBUG = Prefs['debug']
-        Log("update(%s)" % metadata.id)
-        mid = metadata.id
-        id_query = "query{findScene(id:%s){id,title,details,urls,date,files{path},rating100,paths{screenshot,stream}movies{movie{id,name}}studio{id,name,image_path,parent_studio{id,name,details}}organized,stash_ids{stash_id,endpoint}tags{id,name}performers{name,image_path,tags{id,name}}movies{movie{name}}galleries{id,title,url}}}"
-        data = HttpReq(id_query % mid)
-        data = data['data']['findScene']
+        # INCLUDES also finds longer names ("scene1" matches "scene10"), so prefer exact file names.
+        exact_ids = set(scene['id'] for scene in scenes
+                        if [f for f in scene.get('files') or [] if path_stem(f.get('path')).lower() == stem.lower()])
+        for scene in scenes:
+            if scene['id'] in exact_ids:
+                score = 100 if len(exact_ids) == 1 else 95
+            elif len(scenes) == 1:
+                score = 90
+            else:
+                score = 80
+
+            date = to_unicode(scene.get('date'))
+            title = to_unicode(scene.get('title')).strip() or stem
+            fallback = u'%s - %s' % (title, date) if date else title
+            name = FormattedTitle(scene, fallback) if Prefs['UseFormattedTitle'] else fallback
+
+            Log(u'Title found: %s  Score: %d  ID: %s' % (name, score, scene['id']))
+            extra = {'year': int(date[:4])} if date[:4].isdigit() else {}
+            results.Append(MetadataSearchResult(id=str(scene['id']), name=name, score=score, lang=lang, **extra))
+
+    def update(self, metadata, media, lang=Locale.Language.English, force=False):
+        Log(u'update(%s)' % metadata.id)
+        try:
+            data = stash_graphql(SCENE_QUERY, {'id': metadata.id}).get('findScene')
+        except Exception as e:
+            Log.Exception(u'Could not fetch scene %s from Stash: %s' % (metadata.id, e))
+            return
+
+        if not data:
+            # The Plex item still points at a Stash scene ID that no longer exists.
+            # Flag it so it is easy to find and re-match by hand.
+            Log(u'No scene with ID %s in Stash' % metadata.id)
+            if not to_unicode(metadata.title).startswith(u'ZZZFIXME'):
+                metadata.title = u'ZZZFIXME ' + to_unicode(metadata.title)
+            return
+
         metadata.collections.clear()
+        if Prefs['AddOrganizedCollectionTag'] and data.get('organized'):
+            add_collection(metadata, pref_text('OrganizedCollectionTagName', u'Organized'))
 
-        allow_scrape = False
-        if (Prefs["RequireOrganized"] and data["organized"]) or not Prefs["RequireOrganized"]:
-            if DEBUG and Prefs["RequireOrganized"]:
-                Log("Passed 'Organized' Check, continuing...")
-            if (Prefs["RequireURL"] and len(data["urls"])) or not Prefs["RequireURL"]:
-                if DEBUG and Prefs["RequireURL"]:
-                    Log("Passed 'RequireURL' Check, continuing...")
-                if (Prefs["RequireStashID"] and len(data["stash_ids"])) or not Prefs["RequireStashID"]:
-                    if DEBUG and Prefs["RequireStashID"]:
-                        Log("Passed 'RequireURL' Check, continuing...")
-                    allow_scrape = True
-                else:
-                    Log("Failed 'RequireStashID' Check, stopping.")
-                    allow_scrape = False
-            else:
-                Log("Failed 'RequireURL' Check, stopping.")
-                allow_scrape = False
-        else:
-            Log("Failed 'Organized' Check, stopping.")
-            allow_scrape = False
+        if not self.scrape_allowed(data):
+            return
 
-        if (Prefs["AddOrganizedCollectionTag"] and data["organized"]):
-            Log("Scene marked as organized, adding collection.")
-            if (Prefs["OrganizedCollectionTagName"]):
-                organized_string = Prefs["OrganizedCollectionTagName"]
-            else:
-                organized_string = "Organized"
+        run_step('date', self.set_date, metadata, data)
+        run_step('title', self.set_title, metadata, data)
+        run_step('studio', self.set_studio, metadata, data)
+        run_step('rating', self.set_rating, metadata, media, data)
+        run_step('summary', self.set_summary, metadata, data)
+        run_step('collections', self.set_collections, metadata, data)
+        run_step('genres', self.set_genres, metadata, data)
+        run_step('performers', self.set_roles, metadata, data)
+        run_step('images', self.set_images, metadata, data)
+        if Prefs['AddPlexURL']:
+            run_step('Plex URL in Stash', self.add_plex_url, media, data)
+
+    # ------------------------------------------------------------ update steps
+
+    def scrape_allowed(self, data):
+        checks = [
+            ('RequireOrganized', bool(data.get('organized'))),
+            ('RequireURL', bool(data.get('urls'))),
+            ('RequireStashID', bool(data.get('stash_ids'))),
+        ]
+        for pref, passed in checks:
+            if not Prefs[pref]:
+                continue
+            if not passed:
+                Log(u"Scene %s failed the '%s' check; not updating its metadata" % (data['id'], pref))
+                return False
+            LogDebug(u"Passed the '%s' check" % pref)
+        return True
+
+    def set_date(self, metadata, data):
+        if not data.get('date'):
+            return
+        # Stash dates are YYYY-MM-DD (allow YYYY-MM or YYYY too). dateutil is avoided: Plex's
+        # sandbox imports dateutil.parser as the parser class, not the module, unlike plain Python.
+        text = data['date'].strip()[:10]
+        date_format = {10: '%Y-%m-%d', 7: '%Y-%m', 4: '%Y'}.get(len(text), '%Y-%m-%d')
+        date = datetime.datetime.strptime(text, date_format).date()
+        metadata.originally_available_at = date
+        metadata.year = date.year
+
+    def set_title(self, metadata, data):
+        title = to_unicode(data.get('title')).strip()
+        if not title:
+            return
+        if Prefs['UseFormattedTitle']:
+            title = FormattedTitle(data, title)
+        metadata.title = title
+
+    def set_studio(self, metadata, data):
+        if data.get('studio'):
+            metadata.studio = data['studio']['name']
+
+    def set_rating(self, metadata, media, data):
+        rating100 = data.get('rating100')
+        if rating100 is None:
+            return
+        rating = rating100 / 10.0  # Plex rates out of 10
+        metadata.rating = rating
+        if Prefs['CreateRatingTags']:
+            stars = int(round(rating100 / 20.0))  # Stash and Plex both show 5 stars
+            if stars > 0:
+                add_collection(metadata, u'Rating: %d Star%s' % (stars, u'' if stars == 1 else u's'))
+        if Prefs['SaveUserRatings']:
+            self.sync_user_rating(media, rating)
+
+    def sync_user_rating(self, media, rating):
+        token = os.environ.get('PLEXTOKEN')
+        if not token:
+            Log(u'SaveUserRatings is on, but Plex did not give the agent a PLEXTOKEN; skipping')
+            return
+        token_query = urllib.urlencode({'X-Plex-Token': token})
+        item_url = '%s/library/metadata/%s?%s' % (PLEX_HOST, media.id, token_query)
+        container = json.loads(HTTP.Request(item_url, headers={'Accept': 'application/json'},
+                                            cacheTime=0, immediate=True).content)['MediaContainer']
+        item = container['Metadata'][0]
+        current = float(item.get('userRating') or 0)
+        if abs(current - rating) < 0.01:
+            LogDebug(u'Plex user rating is already %s' % rating)
+            return
+        rate_query = urllib.urlencode({
+            'key': item.get('ratingKey') or media.id,
+            'identifier': container.get('identifier') or 'com.plexapp.plugins.library',
+            'rating': rating,
+        })
+        Log(u'Setting Plex user rating from %s to %s' % (current, rating))
+        request = urllib2.Request('%s/:/rate?%s&%s' % (PLEX_HOST, rate_query, token_query))
+        request.get_method = lambda: 'PUT'
+        urllib2.urlopen(request, timeout=30).read()
+
+    def set_summary(self, metadata, data):
+        if data.get('details'):
+            metadata.summary = data['details'].replace('\n', ' ').replace('\r', '').replace('\t', '')
+
+    def set_collections(self, metadata, data):
+        studio = data.get('studio')
+        if Prefs['CreateSiteCollectionTags'] and studio:
+            prefix = pref_text('PrefixSiteCollectionTags', u'Site: ') if Prefs['CustomSiteCollectionPrefix'] else u''
+            add_collection(metadata, prefix + studio['name'])
+
+        if Prefs['CreateStudioCollectionTags'] and studio:
+            prefix = pref_text('PrefixStudioCollectionTags', u'Studio: ') if Prefs['CustomStudioCollectionPrefix'] else u''
+            parent = studio.get('parent_studio')
+            if parent:
+                add_collection(metadata, prefix + parent['name'])
+            elif Prefs['UseSiteForStudioCollectionTags']:
+                add_collection(metadata, prefix + studio['name'])
+
+        if Prefs['CreateMovieCollectionTags']:
+            prefix = pref_text('PrefixMovieCollectionTags', u'Movie: ')
+            for entry in data.get('groups') or []:
+                name = (entry.get('group') or {}).get('name')
+                if name:
+                    add_collection(metadata, prefix + name)
+
+        if Prefs['CreatePerformerCollectionTags']:
+            prefix = pref_text('PrefixPerformerCollectionTags', u'Actor: ')
+            for performer in data.get('performers') or []:
+                if performer.get('name'):
+                    add_collection(metadata, prefix + performer_label(performer))
+
+    def set_genres(self, metadata, data):
+        metadata.genres.clear()
+        metadata.content_rating = 'XXX'  # everything from Stash is assumed to be adult
+        ignore_tags = pref_id_set('IgnoreTags')
+        collection_tags = pref_id_set('CreateTagCollectionTags')
+        all_tags = bool(Prefs['CreateAllTagCollectionTags'])
+
+        tags = list(data.get('tags') or [])
+        if Prefs['AppendPerformerTags']:
+            for performer in data.get('performers') or []:
+                tags.extend(performer.get('tags') or [])
+
+        added = set()
+        for tag in tags:
+            name = tag.get('name')
+            if not name or name in added or tag.get('id') in ignore_tags or 'ambiguous' in name.lower():
+                continue
+            added.add(name)
+            metadata.genres.add(name)
+            # CreateTagCollectionTags lists the tags to include, or with CreateAllTagCollectionTags the tags to exclude.
+            if (tag.get('id') in collection_tags) != all_tags:
+                add_collection(metadata, name)
+
+    def set_roles(self, metadata, data):
+        metadata.roles.clear()
+        for performer in data.get('performers') or []:
+            if not performer.get('name'):
+                continue
+            role = metadata.roles.new()
+            role.name = performer_label(performer)
+            if performer.get('image_path'):
+                role.photo = with_api_key(performer['image_path'])
+
+    def set_images(self, metadata, data):
+        # Images are keyed by their Stash URL, which carries a ?t= timestamp that changes when the
+        # image does: an image already stored under its key is not downloaded again, and keys that
+        # are no longer current are removed at the end.
+        valid = {'posters': [], 'art': []}
+        complete = [True]
+
+        def add(kind, url, sort_order):
+            valid[kind].append(url)
+            images = getattr(metadata, kind)
+            if url in images:
+                return
             try:
-                metadata.collections.add(organized_string)
-            except:
-                pass
+                images[url] = Proxy.Media(fetch_image(url), sort_order=sort_order)
+                LogDebug(u'Added %s image %s' % (kind, url))
+            except Exception as e:
+                complete[0] = False
+                Log(u'Could not download %s: %s' % (url, e))
 
-        if not (data): # This happens when StashID has been changed, but the existing scene in Plex is connected to the old stash ID.
-            Log("No results on this stash ID!")
-            allow_scrape = False
-            metadata.title = "ZZZFIXME " + str(metadata.title) # Set this weird title, so easier for you to manually re-match the scene in Plex.
-            pass
+        screenshot = (data.get('paths') or {}).get('screenshot')
+        if screenshot:
+            # The screenshot is not used as background art: a duplicate of the poster isn't useful there.
+            add('posters', screenshot, 1)
 
-        if allow_scrape:
-            if data['date']:
+        if Prefs['IncludeGalleryImages']:
+            order = 2
+            for gallery in data.get('galleries') or []:
                 try:
-                    Log("Trying to parse:" + data["date"])
-                    date=dateparser().parse(data["date"])
-                except Exception as ex:
-                    Log(ex)
-                    date=None
-                    pass
-                # Set the date and year if found.
-                if date is not None:
-                    metadata.originally_available_at = date
-                    metadata.year = date.year
-
-            # Get the title
-            if data['title']:
-                title = data["title"]
-                if Prefs['UseFormattedTitle']:
-                    title = FormattedTitle(data, title)
-                metadata.title = title
-
-            # Get the Studio
-            if not data["studio"] is None:
-                metadata.studio = data["studio"]["name"]
-
-            # Get the rating
-            if not data["rating100"] is None:
-                stashRating = float(data["rating100"] / 10)
-                metadata.rating = stashRating
-                if Prefs["CreateRatingTags"]:
-                    if int(stashRating) > 0:
-                        rating = str(int(stashRating))
-                        ratingstring = "Rating: " + rating + " Stars"
-                        try:
-                            metadata.collections.add(ratingstring)
-                        except:
-                            pass
-                if Prefs["SaveUserRatings"]:
-                    # set stash rating to plex rating
-                    if not stashRating is None:
-                        Log('Set media rating to %s' % stashRating)
-                        host = "http://127.0.0.1:32400"
-                        token = os.environ['PLEXTOKEN']
-
-                        # get section details
-                        # inspired by https://github.com/suparngp/plex-personal-shows-agent.bundle/blob/master/Contents/Code/__init__.py#L31
-                        sectionQueryEncoded = urllib.urlencode({
-                            "X-Plex-Token": token
-                        })
-                        section_lookup_url = '{host}/library/metadata/{media_id}?{sectionQueryEncoded}'.format(
-                            host=host,
-                            media_id=media.id,
-                            sectionQueryEncoded=sectionQueryEncoded
-                        )
-                        if DEBUG:
-                            Log('Section lookup request: %s' % section_lookup_url)
-                        ratings_meta = json.loads(HTTP.Request(url=section_lookup_url, immediate=True, headers={'Accept': 'application/json'}).content)
-
-                        identifier = ratings_meta['MediaContainer']['identifier']
-                        if 'ratingKey' in ratings_meta['MediaContainer']['Metadata'][0] and ratings_meta['MediaContainer']['Metadata'][0]['ratingKey']:
-                            rating_key = ratings_meta['MediaContainer']['Metadata'][0]['ratingKey']
-                        else:
-                            rating_key = 0
-                        if 'userRating' in ratings_meta['MediaContainer']['Metadata'][0] and ratings_meta['MediaContainer']['Metadata'][0]['userRating']:
-                            userRating = ratings_meta['MediaContainer']['Metadata'][0]['userRating']
-                        else:
-                            userRating = 0
-
-                        if float(userRating) != float(stashRating):
-                            rateQueryEncoded = urllib.urlencode({
-                                "key": rating_key,
-                                "identifier": identifier,
-                                "rating": stashRating,
-                                "X-Plex-Token": token
-                            })
-                            rateUrl = '{host}/:/rate?{rateQueryEncoded}'.format(
-                                host=host,
-                                rateQueryEncoded=rateQueryEncoded
-                            )
-                            if DEBUG:
-                                Log('Rate request: %s' % rateUrl)
-                            # inspired by https://github.com/pkkid/python-plexapi/blob/9b8c7d522d1ca94a0782b940c03d257d8dd071a0/plexapi/mixins.py#L317
-                            request = urllib2.Request(url=rateUrl, data=urllib.urlencode({'dummy':'dummy'}), headers={
-                                'Content-Type': 'text/html',
-                            })
-                            request.get_method = lambda: 'GET'
-                            response = urllib2.urlopen(request)
-                            if DEBUG:
-                                Log("setUserRating: response: %s" % response.read())
-                        else:
-                            Log("User rating %s already set to %s" % (userRating, stashRating))
-                    else:
-                        Log("Media has no user rating, skipping")
-
-            # Set the summary
-            if data['details']:
-                summary = data["details"].replace("\n", " ").replace("\r", "").replace("\t", "")
-                metadata.summary = summary
-
-            # Set series and add to collections
-            if Prefs["CreateSiteCollectionTags"]:
-                if not data["studio"] is None:
-                    if Prefs["CustomSiteCollectionPrefix"]:
-                        if Prefs["PrefixSiteCollectionTags"]:
-                            SitePrefix = Prefs["PrefixSiteCollectionTags"]
-                        else:
-                            SitePrefix = "Site: "
-                    else:
-                        SitePrefix = ""
-                    site = SitePrefix + data["studio"]["name"]
-                    try:
-                        if DEBUG:
-                            Log("Adding Site Collection: " + site)
-                        metadata.collections.add(site)
-                    except:
-                        pass
-            if Prefs["CreateStudioCollectionTags"]:
-                if not data["studio"] is None:
-                    if Prefs["CustomStudioCollectionPrefix"]:
-                        if Prefs["PrefixStudioCollectionTags"]:
-                            StudioPrefix = Prefs["PrefixStudioCollectionTags"]
-                        else:
-                            StudioPrefix = "Studio: "
-                    else:
-                        StudioPrefix = ""
-                    if not data["studio"]["parent_studio"] is None:
-                        site = StudioPrefix + data["studio"]["parent_studio"]["name"]
-                    else:
-                        if Prefs["UseSiteForStudioCollectionTags"]:
-                            site = StudioPrefix + data["studio"]["name"]
-                        else:
-                            site = None
-                    try:
-                        if DEBUG:
-                            Log("Adding Studio Collection: " + site)
-                        if site:
-                            metadata.collections.add(site)
-                    except:
-                        pass
-            if Prefs["CreateMovieCollectionTags"]:
-                if not data["movies"] is None:
-                    for movie in data["movies"]:
-                        if Prefs["PrefixMovieCollectionTags"]:
-                            MoviePrefix = Prefs["PrefixMovieCollectionTags"]
-                        else:
-                            MoviePrefix = "Movie: "
-                        if "name" in movie["movie"]:
-                            movie_collection = MoviePrefix + movie["movie"]["name"]
-                        try:
-                            if DEBUG:
-                                Log("Adding Movie Collection: " + movie_collection)
-                            metadata.collections.add(movie_collection)
-                        except:
-                            pass
-            if Prefs["CreatePerformerCollectionTags"]:
-                if not data["performers"] is None:
-                    for performer in data["performers"]:
-                        if Prefs["CreatePerformerCollectionTags"]:
-                            PerformerPrefix = Prefs["PrefixPerformerCollectionTags"]
-                        else:
-                            PerformerPrefix = "Actor: "
-                        if "name" in performer:
-                            actor_collection = PerformerPrefix + performer["name"]
-                        try:
-                            if DEBUG:
-                                Log("Adding Performer Collection: " + actor_collection)
-                            metadata.collections.add(actor_collection)
-                        except:
-                            pass
-
-            # Add the genres
-            metadata.genres.clear()
-            if Prefs["IgnoreTags"]:
-                ignore_tags = Prefs["IgnoreTags"].split(",")
-                ignore_tags = list(map(lambda x: x.strip(), ignore_tags))
-            else:
-                ignore_tags = []
-            if Prefs["CreateTagCollectionTags"]:
-                collection_tags = Prefs["CreateTagCollectionTags"].split(",")
-                collection_tags = list(map(lambda x: x.strip(), collection_tags))
-            else:
-                collection_tags = []
-            metadata.content_rating = "XXX" # Set Plex content rating; we assume everything from Stash is XXX...
-
-            try:
-                if data["tags"]:
-                    genres = data["tags"]
-                    for genre in genres:
-                        if not genre["id"] in ignore_tags and "ambiguous" not in genre["name"].lower():
-                            metadata.genres.add(genre["name"])
-                            if not Prefs["CreateAllTagCollectionTags"] and genre["id"] in collection_tags:
-                                try:
-                                    if DEBUG:
-                                        Log("Adding Tag Collection: " + genre["name"])
-                                    metadata.collections.add(genre["name"])
-                                except:
-                                    pass
-                            elif Prefs["CreateAllTagCollectionTags"] and genre["id"] not in collection_tags:
-                                try:
-                                    if DEBUG:
-                                        Log("Adding Tag Collection: " + genre["name"])
-                                    metadata.collections.add(genre["name"])
-                                except:
-                                    pass
-                if Prefs["AppendPerformerTags"]:
-                    for performer in data["performers"]:
-                        if performer["tags"]:
-                            genres = performer["tags"]
-                            for genre in genres:
-                                if not genre["id"] in ignore_tags and "ambiguous" not in genre["name"].lower() and genre["name"] not in metadata.genres:
-                                    if DEBUG:
-                                        Log("Added Performer (" + performer['name'] + ") tag to scene: " + genre['name'] )
-                                    metadata.genres.add(genre["name"])
-                                    if genre["id"] in collection_tags:
-                                        try:
-                                            if DEBUG:
-                                                Log("Adding Tag Collection: " + genre["name"])
-                                            metadata.collections.add(genre["name"])
-                                        except:
-                                            pass
-            except:
-                pass
-
-            # Add the performers
-            metadata.roles.clear()
-            # Create and populate role with actor's name
-            try:
-                if data["performers"]:
-                    api_string = ""
-                    if Prefs['APIKey']:
-                        api_string = '&apikey=%s' % Prefs['APIKey']
-                    models=data["performers"]
-                    for model in models:
-                        if DEBUG:
-                            Log("Pulling Model: " + model["name"] + " With Image: " + model["image_path"])
-                        role = metadata.roles.new()
-                        role.name = model["name"]
-                        role.photo = model["image_path"] + api_string
-                        # role.role = "" # We can set a role for the performers, but pretty useless in most cases
-            except:
-                pass
-
-            # Add posters and fan art.
-            if not data["paths"]["screenshot"] is None:
-                api_string = ""
-                if Prefs['APIKey']:
-                    api_string = '&apikey=%s' % Prefs['APIKey']
-                try:
-                    thumb = HTTP.Request(data["paths"]["screenshot"] + api_string)
-                    # TODO: see performance impact vs benefit of these two clear_ methods.
-                    #  Seems to impact IO, and probably shouldn't be needed due to Plex removing old bundles every week.
-                    #clear_posters(metadata)
-                    #clear_art(metadata)
-                    metadata.posters[data["paths"]["screenshot"] + api_string] = Proxy.Media(thumb, sort_order=0)
-
-                    # I comment out "art", as it looks much better when it's loaded via the files in Plex, especially on TV-mode. Otherwise you simply have a duplicate cover as background, not very useful.
-                    #metadata.art[data["paths"]["screenshot"] + api_string] = Proxy.Media(thumb, sort_order=0)
+                    images = stash_graphql(GALLERY_IMAGES_QUERY, {'gallery': gallery['id']})['findImages']['images']
                 except Exception as e:
-                    Log.Exception('Exception creating posters: %s' % str(e))
-                    pass
+                    complete[0] = False
+                    Log(u'Could not list images of gallery %s: %s' % (gallery['id'], e))
+                    continue
+                for image in images:
+                    url = (image.get('paths') or {}).get('image')
+                    if not url:
+                        continue
+                    kinds = ['posters', 'art']
+                    if Prefs['SortGalleryImages']:
+                        sizes = [f for f in image.get('visual_files') or [] if f.get('width') and f.get('height')]
+                        if sizes:
+                            kinds = ['posters'] if sizes[0]['height'] > sizes[0]['width'] else ['art']
+                    for kind in kinds:
+                        add(kind, url, order)
+                    order += 1
 
-            if Prefs["IncludeGalleryImages"]:
-                api_string = ""
-                if Prefs['APIKey']:
-                    api_string = '&apikey=%s' % Prefs['APIKey']
-                if Prefs['UseHTTPS']:
-                    imagestring = 'https://%s:%s/image/%s/image' + api_string
-                else:
-                    imagestring = 'http://%s:%s/image/%s/image' + api_string
-                if not data["galleries"] is None:
-                    for gallery in data["galleries"]:
-                        for image in gallery["images"]:
-                            if Prefs["SortGalleryImages"]:
-                                if image["file"]["height"] > image["file"]["width"]:
-                                    image_orientation = "poster"
-                                else:
-                                    image_orientation = "background"
-                            else:
-                                image_orientation = "all"
-                            imageurl = imagestring % (Prefs['Hostname'], Prefs['Port'], image["id"])
-                            try:
-                                thumb = HTTP.Request(imageurl)
-                                if image_orientation == "poster" or image_orientation == "all":
-                                    if DEBUG:
-                                        Log("Inserting Poster image: " + image["title"] + " (" + str(image["file"]["width"]) + "x" + str(image["file"]["height"]) + " WxH)")
-                                    metadata.posters[imageurl] = Proxy.Media(thumb)
-                                if image_orientation == "background" or image_orientation == "all":
-                                    if DEBUG:
-                                        Log("Inserting Background image: " + image["title"] + " (" + str(image["file"]["width"]) + "x" + str(image["file"]["height"]) + " WxH)")
-                                        metadata.art[imageurl] = Proxy.Media(thumb)
-                            except Exception as e:
-                                pass
+        # Only prune when everything was fetched, so a Stash outage doesn't wipe existing images.
+        if complete[0]:
+            metadata.posters.validate_keys(valid['posters'])
+            metadata.art.validate_keys(valid['art'])
 
-            if Prefs["AddPlexURL"]:
-                addurl = "plex/library/metadata/%s" % media.id
-                if addurl not in data["urls"]:
-                    Log("Adding Plex ID to Stash")
-                    stashQL = """{"query":"mutation UpdateSceneURLs($input: BulkSceneUpdateInput!){ bulkSceneUpdate(input: $input) { id, urls } }","variables":{"input":{"ids":%s,"urls":{"values":"%s","mode":"ADD"}}},"operationName":"UpdateSceneURLs"}""" % (metadata.id, addurl)
-                    data = HttpPost(stashQL)
-                else:
-                    if DEBUG:
-                        Log("Plex URL already exists on Stash")
-                    pass
+    def add_plex_url(self, media, data):
+        plex_url = u'plex/library/metadata/%s' % media.id
+        if plex_url in (data.get('urls') or []):
+            LogDebug(u'Plex URL already exists on the Stash scene')
+            return
+        Log(u'Adding Plex URL %s to Stash scene %s' % (plex_url, data['id']))
+        stash_graphql(ADD_URL_MUTATION, {'input': {'ids': [data['id']], 'urls': {'values': [plex_url], 'mode': 'ADD'}}})
 
+
+def ValidatePrefs():
+    pass
+
+def Start():
+    Log(u'Stash metadata agent started; debug logging is %s' % ('on' if debug_enabled() else 'off'))
+    HTTP.Headers['Accept'] = 'application/json'
+    HTTP.CacheTime = 0.1
